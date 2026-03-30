@@ -33,10 +33,10 @@ import random
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from scipy.stats import spearmanr
 from torch.utils.data import DataLoader, Dataset
 
 from data_loader import (
@@ -79,6 +79,8 @@ def parse_args():
     p.add_argument('--lr', type=float, default=1e-7, help='Learning rate (default: 1e-7)')
     p.add_argument('--wd', type=float, default=1e-5, help='Weight decay')
     p.add_argument('--batch-size', type=int, default=512)
+    p.add_argument('--num-workers', type=int, default=4,
+                   help='DataLoader worker processes for parallel data loading')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--use-cuda', action='store_true')
     p.add_argument('--no-zscore', action='store_true',
@@ -158,6 +160,12 @@ def compute_ic_metrics(
     information ratio (mean / std) are then reported over all dates,
     annualised by sqrt(252).
 
+    Vectorised implementation: builds a DataFrame, groups by date, and
+    computes both metrics in a single pandas pass instead of a per-date
+    Python loop with scipy calls.  Spearman rank correlation is computed
+    as Pearson correlation on the within-date ranks (equivalent result,
+    much faster because it avoids repeated scipy.spearmanr overhead).
+
     Parameters
     ----------
     pred   : predicted score for each sample
@@ -168,32 +176,22 @@ def compute_ic_metrics(
     -------
     dict with keys: IC, ICIR, RankIC, RankICIR, n_dates
     """
-    daily_ic = []
-    daily_rank_ic = []
+    df = pd.DataFrame({'date': dates, 'pred': pred, 'label': label})
 
-    for date in np.unique(dates):
-        mask = dates == date
-        p = pred[mask]
-        lbl = label[mask]
-        if len(p) < 2:
-            continue
+    # Within each date, also compute ranks for RankIC
+    df['pred_rank']  = df.groupby('date')['pred'].rank()
+    df['label_rank'] = df.groupby('date')['label'].rank()
 
-        # Pearson IC
-        if p.std() < 1e-8 or lbl.std() < 1e-8:
-            ic = 0.0
-        else:
-            ic = float(np.corrcoef(p, lbl)[0, 1])
+    def _corr(g):
+        if len(g) < 2:
+            return pd.Series({'ic': np.nan, 'ric': np.nan})
+        ic  = g['pred'].corr(g['label'])            # Pearson IC
+        ric = g['pred_rank'].corr(g['label_rank'])  # Spearman RankIC via rank-Pearson
+        return pd.Series({'ic': ic, 'ric': ric})
 
-        # Spearman RankIC
-        rank_ic, _ = spearmanr(p, lbl)
-        if np.isnan(rank_ic):
-            rank_ic = 0.0
-
-        daily_ic.append(ic)
-        daily_rank_ic.append(float(rank_ic))
-
-    daily_ic = np.array(daily_ic)
-    daily_rank_ic = np.array(daily_rank_ic)
+    daily = df.groupby('date').apply(_corr).dropna()
+    daily_ic      = daily['ic'].values.astype(np.float64)
+    daily_rank_ic = daily['ric'].values.astype(np.float64)
 
     sqrt_t = np.sqrt(252)  # annualisation factor
 
@@ -228,17 +226,37 @@ def train_one_epoch(
     loader: DataLoader,
     optimiser: torch.optim.Optimizer,
     device: torch.device,
+    scaler: torch.amp.GradScaler,
 ) -> float:
+    """
+    One full pass over the training set.
+
+    Uses Automatic Mixed Precision (AMP) when a CUDA device is available:
+    - torch.amp.autocast  – runs forward pass in float16, saving memory and
+                            boosting throughput on Tensor Core GPUs
+    - GradScaler          – scales the loss to prevent float16 underflow in
+                            the backward pass, then unscales before the step
+
+    set_to_none=True in zero_grad is slightly faster than filling with zeros
+    because it skips the memset and lets PyTorch skip gradient accumulation
+    for unused parameters.
+
+    non_blocking=True overlaps CPU→GPU transfers with computation when
+    pin_memory=True is set on the DataLoader.
+    """
     model.train()
+    use_amp = device.type == 'cuda'
     total_loss = 0.0
     for X_batch, y_batch in loader:
-        X_batch = X_batch.to(device)
-        y_batch = y_batch.to(device)
-        pred = model(X_batch)
-        loss = F.mse_loss(pred, y_batch)
-        optimiser.zero_grad()
-        loss.backward()
-        optimiser.step()
+        X_batch = X_batch.to(device, non_blocking=True)
+        y_batch = y_batch.to(device, non_blocking=True)
+        with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+            pred = model(X_batch)
+            loss = F.mse_loss(pred, y_batch)
+        optimiser.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        scaler.step(optimiser)
+        scaler.update()
         total_loss += loss.item() * len(y_batch)
     return total_loss / len(loader.dataset)
 
@@ -250,10 +268,12 @@ def predict_all(
     device: torch.device,
 ) -> np.ndarray:
     model.eval()
+    use_amp = device.type == 'cuda'
     preds = []
     for X_batch, _ in loader:
-        X_batch = X_batch.to(device)
-        preds.append(model(X_batch).cpu().numpy())
+        X_batch = X_batch.to(device, non_blocking=True)
+        with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+            preds.append(model(X_batch).float().cpu().numpy())
     return np.concatenate(preds)
 
 
@@ -318,16 +338,23 @@ def main():
     # ------------------------------------------------------------------
     # 3. DataLoaders
     # ------------------------------------------------------------------
+    pin = device.type == 'cuda'
     train_loader = DataLoader(
         StockDataset(X_train, y_train),
         batch_size=args.batch_size,
         shuffle=True,
         drop_last=False,
+        num_workers=args.num_workers,   # parallel prefetching
+        pin_memory=pin,                 # page-locked memory for faster GPU transfer
+        persistent_workers=args.num_workers > 0,
     )
     test_loader = DataLoader(
         StockDataset(X_test, y_test),
         batch_size=args.batch_size,
         shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=pin,
+        persistent_workers=args.num_workers > 0,
     )
 
     # ------------------------------------------------------------------
@@ -343,13 +370,15 @@ def main():
     print(f"\nModel parameters: {total_params:,}")
 
     optimiser = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.wd)
+    # GradScaler is a no-op on CPU; enabled=True only matters for CUDA AMP
+    scaler = torch.amp.GradScaler(device=device.type, enabled=device.type == 'cuda')
 
     # ------------------------------------------------------------------
     # 5. Training loop
     # ------------------------------------------------------------------
     print("\nTraining...\n" + "-" * 68)
     for epoch in range(1, args.epochs + 1):
-        train_loss = train_one_epoch(model, train_loader, optimiser, device)
+        train_loss = train_one_epoch(model, train_loader, optimiser, device, scaler)
 
         if epoch % 10 == 0 or epoch == 1:
             train_pred = predict_all(model, train_loader, device)
