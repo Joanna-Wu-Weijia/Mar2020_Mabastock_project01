@@ -192,14 +192,17 @@ def add_return_label(
     label[t] = close[t + horizon] / close[t] - 1  (per stock)
 
     Rows whose label is NaN (end of series) are dropped.
+
+    Vectorised: uses groupby.transform instead of groupby.apply to avoid
+    the overhead of calling a Python function once per group.
     """
     panel = panel.copy()
-
-    def _fwd_return(grp):
-        grp[label_col] = grp[price_col].pct_change(horizon).shift(-horizon)
-        return grp
-
-    panel = panel.groupby(level='stock', group_keys=False).apply(_fwd_return)
+    # pct_change(horizon) gives close[t]/close[t-horizon]-1;
+    # shift(-horizon) pushes it forward so label[t] reflects the *future* return.
+    panel[label_col] = (
+        panel.groupby(level='stock')[price_col]
+        .transform(lambda s: s.pct_change(horizon).shift(-horizon))
+    )
     panel = panel.dropna(subset=[label_col])
     return panel
 
@@ -222,6 +225,10 @@ def make_sequences(
 
     Rows where any feature in the window is NaN are dropped.
 
+    Implementation uses numpy stride tricks (as_strided) to build all windows
+    for a stock in one vectorised operation instead of a Python inner loop,
+    which gives a large speedup for large datasets.
+
     Returns
     -------
     X      : (N, seq_len, n_features)  float32
@@ -229,37 +236,45 @@ def make_sequences(
     dates  : (N,)                      np.datetime64
     stocks : (N,)                      str
     """
-    feature_arrays = []   # per stock
+    feature_arrays = []
     label_arrays = []
     date_arrays = []
     stock_arrays = []
 
-    dates_all = panel.index.get_level_values('date').unique()
-    date_to_pos = {d: i for i, d in enumerate(dates_all)}
-
     for stock, grp in panel.groupby(level='stock'):
         grp = grp.sort_index(level='date')
         feat = grp[feature_cols].values.astype(np.float32)  # (T, F)
-        lab = grp[label_col].values.astype(np.float32)      # (T,)
+        lab  = grp[label_col].values.astype(np.float32)     # (T,)
         dates = grp.index.get_level_values('date').values    # (T,)
 
-        T = len(feat)
-        for i in range(seq_len - 1, T):
-            window = feat[i - seq_len + 1: i + 1]           # (seq_len, F)
-            if np.isnan(window).any():
-                continue
-            feature_arrays.append(window)
-            label_arrays.append(lab[i])
-            date_arrays.append(dates[i])
-            stock_arrays.append(stock)
+        T, F = feat.shape
+        if T < seq_len:
+            continue
+
+        # Build all windows at once with stride tricks – zero copy until .copy()
+        # Shape: (T - seq_len + 1, seq_len, F)
+        s0, s1 = feat.strides
+        windows = np.lib.stride_tricks.as_strided(
+            feat,
+            shape=(T - seq_len + 1, seq_len, F),
+            strides=(s0, s0, s1),
+        )
+
+        # Boolean mask: keep only windows with no NaN value
+        valid = ~np.isnan(windows).any(axis=(1, 2))
+
+        feature_arrays.append(windows[valid].copy())   # materialise the strided view
+        label_arrays.append(lab[seq_len - 1:][valid])
+        date_arrays.append(dates[seq_len - 1:][valid])
+        stock_arrays.append(np.full(valid.sum(), stock))
 
     if not feature_arrays:
         raise ValueError("No valid sequences found. Check data and seq_len.")
 
-    X = np.stack(feature_arrays)            # (N, seq_len, F)
-    y = np.array(label_arrays, dtype=np.float32)
-    dates_out = np.array(date_arrays)
-    stocks_out = np.array(stock_arrays)
+    X      = np.concatenate(feature_arrays)
+    y      = np.concatenate(label_arrays).astype(np.float32)
+    dates_out  = np.concatenate(date_arrays)
+    stocks_out = np.concatenate(stock_arrays)
     return X, y, dates_out, stocks_out
 
 
@@ -271,18 +286,14 @@ def cross_sectional_zscore(panel: pd.DataFrame, cols: List[str]) -> pd.DataFrame
     """
     Z-score each feature cross-sectionally (within each date) so that the
     model sees comparable magnitudes across stocks.
+
+    Vectorised: uses groupby.transform (single pandas C-level pass per column)
+    instead of groupby.apply (Python callback per group), which is much faster
+    on large panels.
     """
     panel = panel.copy()
-
-    def _zscore(grp):
-        for c in cols:
-            mu = grp[c].mean()
-            sigma = grp[c].std()
-            if sigma > 1e-8:
-                grp[c] = (grp[c] - mu) / sigma
-            else:
-                grp[c] = 0.0
-        return grp
-
-    panel = panel.groupby(level='date', group_keys=False).apply(_zscore)
+    grp = panel.groupby(level='date')[cols]
+    mu    = grp.transform('mean')
+    sigma = grp.transform('std').clip(lower=1e-8)
+    panel[cols] = (panel[cols] - mu) / sigma
     return panel
