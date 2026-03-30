@@ -10,10 +10,14 @@ Metrics reported:
 
 Usage
 -----
-python main.py --qlib-dir /path/to/my_qlib_data \\
+python main.py  # qlib data defaults to ~/Desktop/my_qlib_data
+
+Optional explicit paths / flags, e.g.:
+
+python main.py --qlib-dir ~/Desktop/my_qlib_data \\
                --universe csi300 \\
-               --start-date 2018-01-01 \\
-               --end-date   2022-12-31 \\
+               --start-date 2020-01-04 \\
+               --end-date   2026-03-20 \\
                --test-ratio 0.2 \\
                --seq-len 20 \\
                --horizon 1 \\
@@ -26,6 +30,7 @@ python main.py --qlib-dir /path/to/my_qlib_data \\
 
 import argparse
 import random
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -43,6 +48,8 @@ from data_loader import (
 )
 from mamba import Mamba, MambaConfig
 
+_DEFAULT_QLIB_DIR = str(Path.home() / "Desktop" / "my_qlib_data")
+
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -50,14 +57,16 @@ from mamba import Mamba, MambaConfig
 
 def parse_args():
     p = argparse.ArgumentParser(description="MambaStock with qlib data")
-    p.add_argument('--qlib-dir', type=str, required=True,
-                   help='Root directory of qlib data (contains calendars/, features/, instruments/)')
+    p.add_argument('--qlib-dir', type=str, default=_DEFAULT_QLIB_DIR,
+                   help='Root directory of qlib data (default: ~/Desktop/my_qlib_data)')
     p.add_argument('--universe', type=str, default='csi300',
                    help='Instrument universe, e.g. csi300, csi500, all')
     p.add_argument('--features', type=str, nargs='+', default=DEFAULT_FEATURES,
                    help='Feature names to use (must match .day.bin file names)')
-    p.add_argument('--start-date', type=str, default=None, help='e.g. 2018-01-01')
-    p.add_argument('--end-date',   type=str, default=None, help='e.g. 2022-12-31')
+    p.add_argument('--start-date', type=str, default='2020-01-04',
+                   help='ISO start date (default: 2020-01-04)')
+    p.add_argument('--end-date', type=str, default='2026-03-20',
+                   help='ISO end date (default: 2026-03-20)')
     p.add_argument('--test-ratio', type=float, default=0.2,
                    help='Fraction of dates held out for test (chronological split)')
     p.add_argument('--seq-len', type=int, default=20,
