@@ -20,7 +20,7 @@ python main.py --qlib-dir /path/to/my_qlib_data \\
                --hidden 64 \\
                --layers 2 \\
                --epochs 50 \\
-               --lr 1e-3 \\
+               --lr 1e-7 \\
                --batch-size 512
 """
 
@@ -67,7 +67,7 @@ def parse_args():
     p.add_argument('--hidden', type=int, default=64, help='Mamba d_model')
     p.add_argument('--layers', type=int, default=2,  help='Number of Mamba layers')
     p.add_argument('--epochs', type=int, default=50)
-    p.add_argument('--lr', type=float, default=1e-3)
+    p.add_argument('--lr', type=float, default=1e-7, help='Learning rate (default: 1e-7)')
     p.add_argument('--wd', type=float, default=1e-5, help='Weight decay')
     p.add_argument('--batch-size', type=int, default=512)
     p.add_argument('--seed', type=int, default=42)
